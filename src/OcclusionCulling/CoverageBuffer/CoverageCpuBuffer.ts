@@ -11,7 +11,8 @@ import type { ICoverageCpuBuffer } from "./ICoverageCpuBuffer.js";
  * Reprojection scatters every sample of the last capture into the current
  * camera and the nearest one wins. A pixel no sample landed on takes the
  * farthest sample of its 3×3 neighbours, then the depth bias moves every
- * occluder back.
+ * occluder back. The previous reprojected map is reused when the capture and
+ * camera have not changed.
  *
  * The AABB test rasterizes only the faces that look at the camera. A texel
  * occludes when it is nearer than the nearest eye Z of that triangle. After
@@ -108,6 +109,23 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
     // Scatter target. 0 = no sample landed. Grown to the packed pixel count.
     let _scatter = _emptyF32;
 
+    // Last finished update. Unchanged capture and camera reuse that map.
+    let _cacheReady = false;
+    let _cacheN0 = 0;
+    let _cacheBias = 0;
+    let _cacheMin = 1;
+    let _cacheMax = 1;
+    const _cacheSrcVP = new Float32Array(16);
+    const _cacheDstVP = new Float32Array(16);
+    const _cacheSrcParams = new Float32Array(4);
+    const _cacheDstParams = new Float32Array(4);
+    let _cacheSrcDepth = _emptyF32;
+    let _cacheSrcBits = _emptyU32;
+    let _cacheReproj = _emptyF32;
+    let _mipLayoutW = 0;
+    let _mipLayoutH = 0;
+    let _mipNeed = 0;
+
     const _job = {
         reprojectMs: 0,
         mipMs: 0,
@@ -197,6 +215,7 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
 
             if (this._n0 !== n0) {
                 this._built = false;
+                _cacheReady = false;
             }
 
             const queueCount = u32[3] | 0;
@@ -225,14 +244,77 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             }
 
             const t0 = performance.now();
-            this._reprojectDepth();
-            const t1 = performance.now();
-            buildMaxMips(this._reprojected, this._width, this._height);
-            _job.reprojectMs = t1 - t0;
-            _job.mipMs = performance.now() - t1;
+            if (this._restoreCachedUpdate()) {
+                _job.reprojectMs = performance.now() - t0;
+                _job.mipMs = 0;
+            }
+            else {
+                this._reprojectDepth();
+                const t1 = performance.now();
+                buildMaxMips(this._reprojected, this._width, this._height);
+                this._storeCachedUpdate();
+                _job.reprojectMs = t1 - t0;
+                _job.mipMs = performance.now() - t1;
+            }
             this._globalMin = _rangeMin;
             this._globalMax = _rangeMax;
             this._built = true;
+        }
+
+        private _inputsMatchCache(): boolean {
+            if (!_cacheReady || _cacheN0 !== this._n0 || _cacheBias !== this._depthBias) {
+                return false;
+            }
+            const f32 = this._busF32;
+            if (!same16(f32, F32_SRC_VP, _cacheSrcVP) ||
+                !same16(f32, F32_DST_VP, _cacheDstVP) ||
+                !same4(f32, F32_SRC_PARAMS, _cacheSrcParams) ||
+                !same4(f32, F32_DST_PARAMS, _cacheDstParams)) {
+                return false;
+            }
+            const src = _cacheSrcBits;
+            const n = this._n0;
+            const off = F32_SRC_DEPTH;
+            const bits = this._busU32;
+            for (let i = 0; i < n; i++) {
+                if (bits[off + i] !== src[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private _restoreCachedUpdate(): boolean {
+            if (!this._inputsMatchCache() || _cacheReproj.length < this._n0) {
+                return false;
+            }
+            this._reprojected.set(_cacheReproj.subarray(0, this._n0));
+            _rangeMin = _cacheMin;
+            _rangeMax = _cacheMax;
+            return true;
+        }
+
+        private _storeCachedUpdate(): void {
+            const n = this._n0;
+            const f32 = this._busF32;
+            if (_cacheSrcDepth.length < n) {
+                _cacheSrcDepth = new Float32Array(n);
+                _cacheSrcBits = new Uint32Array(_cacheSrcDepth.buffer);
+            }
+            if (_cacheReproj.length < n) {
+                _cacheReproj = new Float32Array(n);
+            }
+            _cacheSrcDepth.set(f32.subarray(F32_SRC_DEPTH, F32_SRC_DEPTH + n));
+            _cacheReproj.set(this._reprojected.subarray(0, n));
+            _cacheSrcVP.set(f32.subarray(F32_SRC_VP, F32_SRC_VP + 16));
+            _cacheDstVP.set(f32.subarray(F32_DST_VP, F32_DST_VP + 16));
+            _cacheSrcParams.set(f32.subarray(F32_SRC_PARAMS, F32_SRC_PARAMS + 4));
+            _cacheDstParams.set(f32.subarray(F32_DST_PARAMS, F32_DST_PARAMS + 4));
+            _cacheBias = this._depthBias;
+            _cacheN0 = n;
+            _cacheMin = _rangeMin;
+            _cacheMax = _rangeMax;
+            _cacheReady = true;
         }
 
         public test() {
@@ -452,13 +534,37 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
                     let d = s[i];
 
                     if (d === 0) {
-                        const x0 = x > 0 ? x - 1 : 0;
-                        const x1 = x < lastX ? x + 1 : lastX;
-                        for (let yy = y0; yy <= y1; yy++) {
-                            const r = yy * w;
-                            for (let xx = x0; xx <= x1; xx++) {
-                                const z = s[r + xx];
-                                if (z > d) d = z;
+                        if (y > 0 && y < lastY && x > 0 && x < lastX) {
+                            const r0 = row - w;
+                            const r1 = row;
+                            const r2 = row + w;
+                            d = s[r0 + x - 1];
+                            let z = s[r0 + x];
+                            if (z > d) d = z;
+                            z = s[r0 + x + 1];
+                            if (z > d) d = z;
+                            z = s[r1 + x - 1];
+                            if (z > d) d = z;
+                            z = s[r1 + x];
+                            if (z > d) d = z;
+                            z = s[r1 + x + 1];
+                            if (z > d) d = z;
+                            z = s[r2 + x - 1];
+                            if (z > d) d = z;
+                            z = s[r2 + x];
+                            if (z > d) d = z;
+                            z = s[r2 + x + 1];
+                            if (z > d) d = z;
+                        }
+                        else {
+                            const x0 = x > 0 ? x - 1 : 0;
+                            const x1 = x < lastX ? x + 1 : lastX;
+                            for (let yy = y0; yy <= y1; yy++) {
+                                const r = yy * w;
+                                for (let xx = x0; xx <= x1; xx++) {
+                                    const z = s[r + xx];
+                                    if (z > d) d = z;
+                                }
                             }
                         }
                         if (d === 0) {
@@ -486,9 +592,12 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             hx: number, hy: number, hz: number
         ): TOcclusionResult {
 
-            const dx = absf(this._camX - cx) - hx;
-            const dy = absf(this._camY - cy) - hy;
-            const dz = absf(this._camZ - cz) - hz;
+            const camX = this._camX;
+            const camY = this._camY;
+            const camZ = this._camZ;
+            const dx = absf(camX - cx) - hx;
+            const dy = absf(camY - cy) - hy;
+            const dz = absf(camZ - cz) - hz;
             const ex = dx > 0 ? dx : 0;
             const ey = dy > 0 ? dy : 0;
             const ez = dz > 0 ? dz : 0;
@@ -543,22 +652,22 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             }
 
             let nf = 0;
-            if (this._camX > cx + hx) {
+            if (camX > cx + hx) {
                 _faces[nf++] = 0;
             }
-            else if (this._camX < cx - hx) {
+            else if (camX < cx - hx) {
                 _faces[nf++] = 1;
             }
-            if (this._camY > cy + hy) {
+            if (camY > cy + hy) {
                 _faces[nf++] = 2;
             }
-            else if (this._camY < cy - hy) {
+            else if (camY < cy - hy) {
                 _faces[nf++] = 3;
             }
-            if (this._camZ > cz + hz) {
+            if (camZ > cz + hz) {
                 _faces[nf++] = 4;
             }
-            else if (this._camZ < cz - hz) {
+            else if (camZ < cz - hz) {
                 _faces[nf++] = 5;
             }
 
@@ -585,20 +694,41 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
                     this._reprojected, this._width, this._height
                 )) {
                     coverOnly = 1;
+                    // A projected corner inside the map is a point of the hull,
+                    // so a front face covers that texel. Degenerate projections
+                    // stay on the raster path: a zero-area triangle does not count.
+                    if (_boxMaxX - _boxMinX > 1e-4 && _boxMaxY - _boxMinY > 1e-4) {
+                        const bw = this._width;
+                        const bh = this._height;
+                        for (let i = 0; i < 8; i++) {
+                            const px = _px[i];
+                            const py = _py[i];
+                            if (px >= 0 && py >= 0 && px < bw && py < bh) {
+                                return OCCLUSION_OCCLUDED;
+                            }
+                        }
+                    }
                 }
             }
 
             _faceOverlapped = 0;
 
+            const depth = this._reprojected;
+            const bw = this._width;
+            const bh = this._height;
+            const rectPad = this._rectPad;
+            const dstFar = this._dstFar;
+            const dstNear = this._dstNear;
+
             for (let f = 0; f < nf; f++) {
                 const o = _faces[f] * 6;
-                if (this._triangleSees(FACE_TRIS[o], FACE_TRIS[o + 1], FACE_TRIS[o + 2], clip, coverOnly)) {
+                if (triangleSees(FACE_TRIS[o], FACE_TRIS[o + 1], FACE_TRIS[o + 2], clip, coverOnly, depth, bw, bh, rectPad, dstFar, dstNear)) {
                     return OCCLUSION_VISIBLE;
                 }
                 if (coverOnly && _faceOverlapped) {
                     return OCCLUSION_OCCLUDED;
                 }
-                if (this._triangleSees(FACE_TRIS[o + 3], FACE_TRIS[o + 4], FACE_TRIS[o + 5], clip, coverOnly)) {
+                if (triangleSees(FACE_TRIS[o + 3], FACE_TRIS[o + 4], FACE_TRIS[o + 5], clip, coverOnly, depth, bw, bh, rectPad, dstFar, dstNear)) {
                     return OCCLUSION_VISIBLE;
                 }
                 if (coverOnly && _faceOverlapped) {
@@ -609,72 +739,77 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             return _faceOverlapped ? OCCLUSION_OCCLUDED : OCCLUSION_VISIBLE;
         }
 
-        /**
-         * @returns true when this triangle has a texel the box can be seen through.
-         * A triangle that misses the map does not prove occlusion.
-         */
-        private _triangleSees(
-            i0: number, i1: number, i2: number,
-            clip: boolean, coverOnly: number
-        ) {
+    }
 
-            if (!clip) {
-                return this._rasterSees(
-                    _px[i0], _py[i0], _ce[i0],
-                    _px[i1], _py[i1], _ce[i1],
-                    _px[i2], _py[i2], _ce[i2],
-                    coverOnly
-                );
-            }
+    /**
+     * @returns true when this triangle has a texel the box can be seen through.
+     * A triangle that misses the map does not prove occlusion.
+     */
+    function triangleSees(
+        i0: number, i1: number, i2: number,
+        clip: boolean, coverOnly: number,
+        depth: Float32Array, bw: number, bh: number,
+        pad: number, far: number, near: number
+    ) {
 
-            const n = clipNear(i0, i1, i2, this._dstNear, this._width, this._height);
-            if (n < 3) {
-                return false;
-            }
+        if (!clip) {
+            return markRaster(rasterTri(
+                _px[i0], _py[i0], _ce[i0],
+                _px[i1], _py[i1], _ce[i1],
+                _px[i2], _py[i2], _ce[i2],
+                depth, bw, bh, pad, far, coverOnly
+            ));
+        }
 
-            const x0 = _sx[0], y0 = _sy[0], z0 = _se[0];
-            for (let i = 1; i < n - 1; i++) {
-                if (this._rasterSees(
-                    x0, y0, z0,
-                    _sx[i], _sy[i], _se[i],
-                    _sx[i + 1], _sy[i + 1], _se[i + 1],
-                    coverOnly
-                )) {
-                    return true;
-                }
-            }
+        const n = clipNear(i0, i1, i2, near, bw, bh);
+        if (n < 3) {
             return false;
         }
 
-        private _rasterSees(
-            x0: number, y0: number, z0: number,
-            x1: number, y1: number, z1: number,
-            x2: number, y2: number, z2: number,
-            coverOnly: number
-        ) {
-            const hit = rasterTri(
+        const x0 = _sx[0], y0 = _sy[0], z0 = _se[0];
+        for (let i = 1; i < n - 1; i++) {
+            if (markRaster(rasterTri(
                 x0, y0, z0,
-                x1, y1, z1,
-                x2, y2, z2,
-                this._reprojected,
-                this._width, this._height,
-                this._rectPad, this._dstFar,
-                coverOnly
-            );
-            if (hit > 0) {
+                _sx[i], _sy[i], _se[i],
+                _sx[i + 1], _sy[i + 1], _se[i + 1],
+                depth, bw, bh, pad, far, coverOnly
+            ))) {
                 return true;
             }
-            if (hit === 0) {
-                _faceOverlapped = 1;
-            }
-            return false;
         }
+        return false;
+    }
+
+    function markRaster(hit: number) {
+        if (hit > 0) {
+            return true;
+        }
+        if (hit === 0) {
+            _faceOverlapped = 1;
+        }
+        return false;
     }
 
     function copy16(dst: Float64Array, src: Float32Array, srcOff: number) {
         for (let i = 0; i < 16; i++) {
             dst[i] = src[srcOff + i];
         }
+    }
+
+    function same16(src: Float32Array, srcOff: number, cache: Float32Array) {
+        for (let i = 0; i < 16; i++) {
+            if (src[srcOff + i] !== cache[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function same4(src: Float32Array, srcOff: number, cache: Float32Array) {
+        return src[srcOff] === cache[0] &&
+            src[srcOff + 1] === cache[1] &&
+            src[srcOff + 2] === cache[2] &&
+            src[srcOff + 3] === cache[3];
     }
 
     function copyWithRange(dst: Float32Array, src: Float32Array, srcOff: number, n: number) {
@@ -797,25 +932,85 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
         const m12 = vp[12], m13 = vp[13], m15 = vp[15];
         const v2 = view[2], v6 = view[6], v10 = view[10], v14 = view[14];
 
+        const x0 = cx - hx, x1 = cx + hx;
+        const y0 = cy - hy, y1 = cy + hy;
+        const z0 = cz - hz, z1 = cz + hz;
         let front = 0;
         let minE = 1e30;
-        for (let i = 0; i < 8; i++) {
-            const wx = cx + ((i & 1) ? hx : -hx);
-            const wy = cy + ((i & 2) ? hy : -hy);
-            const wz = cz + ((i & 4) ? hz : -hz);
-            const w = m3 * wx + m7 * wy + m11 * wz + m15;
-            const eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
-            _cx[i] = m0 * wx + m4 * wy + m8 * wz + m12;
-            _cy[i] = m1 * wx + m5 * wy + m9 * wz + m13;
-            _cw[i] = w;
-            _ce[i] = eye;
-            if (eye < minE) {
-                minE = eye;
-            }
-            if (eye > near && w > 0) {
-                front++;
-            }
-        }
+        let wx: number, wy: number, wz: number, w: number, eye: number;
+
+        wx = x0; wy = y0; wz = z0;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[0] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[0] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[0] = w; _ce[0] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x1; wy = y0; wz = z0;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[1] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[1] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[1] = w; _ce[1] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x0; wy = y1; wz = z0;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[2] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[2] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[2] = w; _ce[2] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x1; wy = y1; wz = z0;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[3] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[3] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[3] = w; _ce[3] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x0; wy = y0; wz = z1;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[4] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[4] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[4] = w; _ce[4] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x1; wy = y0; wz = z1;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[5] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[5] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[5] = w; _ce[5] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x0; wy = y1; wz = z1;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[6] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[6] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[6] = w; _ce[6] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
+        wx = x1; wy = y1; wz = z1;
+        w = m3 * wx + m7 * wy + m11 * wz + m15;
+        eye = -(v2 * wx + v6 * wy + v10 * wz + v14);
+        _cx[7] = m0 * wx + m4 * wy + m8 * wz + m12;
+        _cy[7] = m1 * wx + m5 * wy + m9 * wz + m13;
+        _cw[7] = w; _ce[7] = eye;
+        if (eye < minE) minE = eye;
+        if (eye > near && w > 0) front++;
+
         _frontCount = front;
         _cornerMinEye = minE;
     }
@@ -922,27 +1117,32 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
      */
     function buildMaxMips(src: Float32Array, w: number, h: number) {
 
-        _mipW[0] = w;
-        _mipH[0] = h;
-        _mipCount = 1;
+        if (_mipLayoutW !== w || _mipLayoutH !== h) {
+            _mipW[0] = w;
+            _mipH[0] = h;
+            _mipCount = 1;
 
-        let pw = w;
-        let ph = h;
-        let need = 0;
-        while ((pw > 1 || ph > 1) && _mipCount < MIP_LEVELS_MAX) {
-            const nw = (pw + 1) >> 1;
-            const nh = (ph + 1) >> 1;
-            _mipOff[_mipCount] = need;
-            _mipW[_mipCount] = nw;
-            _mipH[_mipCount] = nh;
-            need += nw * nh;
-            _mipCount++;
-            pw = nw;
-            ph = nh;
+            let pw = w;
+            let ph = h;
+            let need = 0;
+            while ((pw > 1 || ph > 1) && _mipCount < MIP_LEVELS_MAX) {
+                const nw = (pw + 1) >> 1;
+                const nh = (ph + 1) >> 1;
+                _mipOff[_mipCount] = need;
+                _mipW[_mipCount] = nw;
+                _mipH[_mipCount] = nh;
+                need += nw * nh;
+                _mipCount++;
+                pw = nw;
+                ph = nh;
+            }
+            _mipNeed = need;
+            _mipLayoutW = w;
+            _mipLayoutH = h;
         }
 
-        if (_mips.length < need) {
-            _mips = new Float32Array(need);
+        if (_mips.length < _mipNeed) {
+            _mips = new Float32Array(_mipNeed);
         }
 
         let prev: Float32Array = src;
@@ -1095,18 +1295,13 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             return;
         }
 
-        const inside = (x: number) => {
-            const px = x + 0.5;
-            return a0 * px + t0 >= 0 && a1 * px + t1 >= 0 && a2 * px + t2 >= 0;
-        };
-
-        if (!inside(s0)) {
+        if (!spanInside(s0, a0, t0, a1, t1, a2, t2)) {
             do {
                 s0++;
-            } while (s0 <= s1 && !inside(s0));
+            } while (s0 <= s1 && !spanInside(s0, a0, t0, a1, t1, a2, t2));
         }
         else {
-            while (s0 > origLo && inside(s0 - 1)) {
+            while (s0 > origLo && spanInside(s0 - 1, a0, t0, a1, t1, a2, t2)) {
                 s0--;
             }
         }
@@ -1115,19 +1310,29 @@ export function defineCoverageCpuBuffer(): new () => ICoverageCpuBuffer {
             _s1 = s1;
             return;
         }
-        if (!inside(s1)) {
+        if (!spanInside(s1, a0, t0, a1, t1, a2, t2)) {
             do {
                 s1--;
-            } while (s1 >= s0 && !inside(s1));
+            } while (s1 >= s0 && !spanInside(s1, a0, t0, a1, t1, a2, t2));
         }
         else {
-            while (s1 < origHi && inside(s1 + 1)) {
+            while (s1 < origHi && spanInside(s1 + 1, a0, t0, a1, t1, a2, t2)) {
                 s1++;
             }
         }
 
         _s0 = s0;
         _s1 = s1;
+    }
+
+    function spanInside(
+        x: number,
+        a0: number, t0: number,
+        a1: number, t1: number,
+        a2: number, t2: number
+    ) {
+        const px = x + 0.5;
+        return a0 * px + t0 >= 0 && a1 * px + t1 >= 0 && a2 * px + t2 >= 0;
     }
 
     /**

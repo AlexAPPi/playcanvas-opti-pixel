@@ -8,19 +8,21 @@ import { OCCLUSION_OCCLUDED, OCCLUSION_UNKNOWN, OCCLUSION_VISIBLE, TOcclusionRes
  * HZB GPU->CPU flag download on the same PBO slots as coverage.
  *
  * A fill slot is reserved on {@link frameUpdate} (or the first {@link enqueue})
- * so AABB ids can be queued before {@link submitFill}. {@link frameRender}
- * publishes FIFO, one slot per frame: each slot is a different AABB queue and
- * a publish replaces the whole answer set, so a skipped slot would lose its ids.
+ * so AABB ids can be queued before {@link submitFill}. One slot publishes per
+ * frame, FIFO: {@link frameUpdate} if the fence is ready, otherwise
+ * {@link frameRender}. Each slot is a different AABB queue and a publish
+ * replaces the whole answer set, so a second publish in the same frame would
+ * drop the first slot's ids.
  *
  * The ring is 3. Chromium signals the frame fence two frames after the
- * capture, and the slot stays busy until {@link frameRender} frees it.
- * {@link frameUpdate} reserves the next slot before that free, so two
- * in-flight slots leave nothing to reserve and a capture is skipped.
+ * capture. {@link frameUpdate} publishes before it reserves the next fill.
+ * Two slots can still skip a capture, so the default stays 3.
  */
 export class HZBTStateQueue extends TFStateQueue<HZBTFState> {
 
     private _fill: HZBTFState | null = null;
     private _fillAttemptFrame = -1;
+    private _publishedFrame = -1;
     private _resultData: Uint32Array;
     private _resultGen: Uint32Array;
     private _resultEpoch = 1;
@@ -50,6 +52,10 @@ export class HZBTStateQueue extends TFStateQueue<HZBTFState> {
     public override frameUpdate(dt: number) {
         super.frameUpdate(dt);
         this._ensureFill();
+    }
+
+    protected override _mayPublish(): boolean {
+        return this._publishedFrame !== this._frameId;
     }
 
     public enqueue(index: number, extra?: number | number[]): number {
@@ -146,10 +152,12 @@ export class HZBTStateQueue extends TFStateQueue<HZBTFState> {
         }
         this._commitSnapshot(slot, count);
         this._resultFrame = slot.submitFrame;
+        this._publishedFrame = this._frameId;
         return true;
     }
 
     protected override _onResize(_elementCount: number): void {
+        this._publishedFrame = -1;
         this._hasResult = false;
     }
 
@@ -160,12 +168,14 @@ export class HZBTStateQueue extends TFStateQueue<HZBTFState> {
     protected override _onDeviceLost(): void {
         this._fill = null;
         this._fillAttemptFrame = -1;
+        this._publishedFrame = -1;
         this._hasResult = false;
     }
 
     protected override _onSlotsDisposed(): void {
         this._fill = null;
         this._fillAttemptFrame = -1;
+        this._publishedFrame = -1;
     }
 
     private _ensureFill(): HZBTFState | null {

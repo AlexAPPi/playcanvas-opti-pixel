@@ -2,6 +2,7 @@ node_modules
 dist
 docs/api
 *.wasm
+prototype/
 
 pcconfig.json
 pcconfig.*.json

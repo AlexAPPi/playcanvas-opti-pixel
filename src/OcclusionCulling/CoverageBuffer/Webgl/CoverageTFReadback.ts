@@ -5,9 +5,9 @@ import { CoverageTFState } from "./CoverageTFState.js";
 
 /**
  * Coverage ring. Pack writes a slot, {@link TFStateQueue.submit} copies it into
- * the PBO, and {@link TFStateQueue.frameRender} publishes the newest finished
- * map into {@link cpuDepth}. The next pack takes any free slot, and only on a
- * capture tick ({@link TFStateQueue.readbackPeriod}).
+ * the PBO, and {@link TFStateQueue.frameUpdate} or {@link TFStateQueue.frameRender}
+ * publishes the newest finished map into {@link cpuDepth}. The next pack takes
+ * any free slot, and only on a capture tick ({@link TFStateQueue.readbackPeriod}).
  *
  * Do not harvest from `capture` / postrender.
  */

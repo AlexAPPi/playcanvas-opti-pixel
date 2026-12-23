@@ -85,8 +85,8 @@ These calls are not interchangeable.
 
 | Call | When | What it does |
 | --- | --- | --- |
-| `tester.frameUpdate(dt)` | Every frame, on `frameupdate`, **before** `enqueue` / `execute` | Advance the readback frame counter. WebGPU also starts `mapAsync` for a copy the previous `frameEnd` could not map yet |
-| `tester.frameRender()` | Every frame, on `framerender` | Copy the newest finished download into `coverage.cpuDepth` and drop the older ones. WebGL copies only after that capture's frame fence has signaled; `getBufferSubData` can still wait for newer commands already recorded. WebGPU copies a map `mapAsync` has already finished |
+| `tester.frameUpdate(dt)` | Every frame, on `frameupdate`, **before** `enqueue` / `execute` | Advance the readback frame counter. WebGL also polls the frame fence and copies a finished download into `coverage.cpuDepth` when at most one frame fence is still open after that poll, so `execute` on `update` can use that map. WebGPU starts `mapAsync` for a copy the previous `frameEnd` could not map yet |
+| `tester.frameRender()` | Every frame, on `framerender` | Poll the fence again and copy the newest finished download into `coverage.cpuDepth`, dropping the older ones. WebGL copies only after that capture's frame fence has signaled and at most one fence is still open. WebGPU copies a map `mapAsync` has already finished |
 | `tester.frameEnd()` | Every frame, on `frameend`, after the capture | Close the frame: WebGL fences everything it recorded, WebGPU starts `mapAsync` for its copy |
 | `tester.enqueue` then `execute(camera)` | `update` | Copy the last published capture (if `cpuVersion` changed). When the worker is idle, transfer the job bus and clear the queue. A busy worker keeps the queue |
 | `hzb.update` or `hzb.updateSceneDepth`, then `tester.updateGPUDepthBuffer(hzb, camera)` | After opaque depth (`postrender`) | Build the pyramid, then pack its chosen mip to view-space Z and start an async readback on a free slot. The pack is skipped when every slot is busy, or on a tick that `readbackPeriod` skips. |
@@ -100,6 +100,9 @@ sequenceDiagram
     participant Worker
 
     App->>Tester: frameUpdate(dt)
+    alt WebGL fence covers a capture and the queue is short
+        Tester->>Buffer: publish the newest finished download
+    end
     App->>Tester: enqueue(id)
     App->>Tester: execute(camera)
     alt cpuReady, worker idle, bus on main
@@ -112,9 +115,9 @@ sequenceDiagram
         Note over Tester: flags UNKNOWN, queue cleared
     end
     App->>Tester: frameRender()
-    alt WebGL fence covers that capture, or the WebGPU map is ready
+    alt WebGL fence covers that capture and the queue is short, or the WebGPU map is ready
         Tester->>Buffer: publish the newest finished download
-    else still running
+    else still running, or newer frames still queued
         Note over Buffer: keep it for a later frame
     end
     App->>HZB: update or updateSceneDepth
@@ -146,14 +149,14 @@ sequenceDiagram
 
 | Device | Pack | Download |
 | --- | --- | --- |
-| WebGL2 (`WebglCoverageBuffer`) | Transform feedback, `texelFetch` of the mip | Ring of `readbackSlots` `STREAM_READ` PBOs (default 2). `copyBufferSubData`, one fence per frame kept until it signals. At most one `getBufferSubData` per `frameRender` |
+| WebGL2 (`WebglCoverageBuffer`) | Transform feedback, `texelFetch` of the mip | Ring of `readbackSlots` `STREAM_READ` PBOs (default 2). `copyBufferSubData`, one fence per frame kept until it signals. `getBufferSubData` runs on `frameUpdate` or `frameRender`, and only while at most one frame fence is still open after the poll |
 | WebGPU (`WebgpuCoverageBuffer`) | Compute, `textureLoad` of the mip, into one storage buffer | Ring of `readbackSlots` persistent `MAP_READ` staging buffers (default 5). `copyBufferToBuffer`, then `mapAsync` from `frameEnd`, retried on the next `frameUpdate` |
 
 Up to `readbackSlots` packed downloads stay in flight. A new pack starts on a capture tick whenever a slot is free, so call it from every `postrender` after the HZB update. A frame with no free slot, and a tick that `readbackPeriod` skips, does no GPU work.
 
-`frameRender` publishes the **newest** eligible slot and retires the older ones unread. Coverage is not FIFO (HZB readback is): every capture replaces the whole depth map, so an older one is only staler. Draining FIFO would pin the latency at `readbackSlots` — once the ring filled, each tick would free exactly one slot and the next capture would refill it, so the oldest would never get younger.
+`frameUpdate` and `frameRender` publish the **newest** eligible slot and retire the older ones unread. Coverage is not FIFO (HZB readback is): every capture replaces the whole depth map, so an older one is only staler. Draining FIFO would pin the latency at `readbackSlots` — once the ring filled, each tick would free exactly one slot and the next capture would refill it, so the oldest would never get younger.
 
-Do not harvest from `capture` / `postrender`. On ANGLE `getBufferSubData` waits for every command recorded so far, not only the copy it reads, so the copy runs only once a fence inserted after that capture has signaled. `frameEnd` inserts that fence in a microtask after the rest of `frameend` (no `gl.flush()`), and the fence is kept until then. Chromium does not signal it on the next frame: the commands flush with the following frame, and `SYNC_STATUS` comes back a frame after that. `frameRender` polls the oldest open fence once and publishes the newest slot that fence covers. A slot newer than the newest signaled fence stays pending; age does not drop it. Nothing forces a copy. The last published map stops counting after `maxResultAge` frames: `cpuReady` goes false and the tester returns `UNKNOWN`.
+Do not harvest from `capture` / `postrender`. On ANGLE `getBufferSubData` waits for every command recorded so far, not only the copy it reads, so the copy runs only once a fence inserted after that capture has signaled. `frameEnd` inserts that fence in a microtask after the rest of `frameend` (no `gl.flush()`), and the fence is kept until then. Chromium does not signal it on the next frame: the commands flush with the following frame, and `SYNC_STATUS` comes back a frame after that. `frameUpdate` and `frameRender` each poll the oldest open fence once — Chromium answers one `SYNC_STATUS` query per task — and publish the newest slot that fence covers. If more than one fence is still open after that poll, newer frames are still on the GPU and the copy waits: the last published map stays, and a heavy frame does not stall the CPU. A slot newer than the newest signaled fence stays pending; age does not drop it. Nothing forces a copy. The last published map stops counting after `maxResultAge` frames: `cpuReady` goes false and the tester returns `UNKNOWN`.
 
 WebGPU follows the same schedule without a fence. `mapAsync` never blocks. `frameEnd` starts it after the frame's submit, and the next `frameUpdate` retries a copy that was still on the open encoder. `frameRender` publishes the newest map that has finished mapping and whose lag has elapsed, and leaves the rest.
 
@@ -165,10 +168,10 @@ Shared by both coverage buffers. WebGL HZB uses the same lag, age, and period; i
 
 | Property | Default | Meaning |
 | --- | --- | --- |
-| `readbackSlots` | `2` WebGL, `5` WebGPU | In-flight download slots, clamped to at least `2`. Coverage acquires after `frameRender` publishes, and a newer map drops the older ones, so two WebGL slots are enough. A dropped WebGPU slot stays busy until its `mapAsync` settles, hence the larger ring. Changing it drops downloads that have not landed. `cpuDepth` from the last finished slot stays. |
+| `readbackSlots` | `2` WebGL, `5` WebGPU | In-flight download slots, clamped to at least `2`. Coverage acquires after `frameUpdate` or `frameRender` publishes, and a newer map drops the older ones, so two WebGL slots are enough. A dropped WebGPU slot stays busy until its `mapAsync` settles, hence the larger ring. Changing it drops downloads that have not landed. `cpuDepth` from the last finished slot stays. |
 | `minReadbackLag` | `1` | Frames from a capture to its earliest copy into `cpuDepth`, clamped to at least `1`. On WebGL the frame fence also has to have signaled; Chromium does that two frames after the capture. On WebGPU the map also has to have finished. A larger value only adds latency. |
 | `maxResultAge` | `10` | Frames, counted from the capture, a published map stays valid. Past that `cpuReady` is false. Never shorter than `minReadbackLag + readbackPeriod`. |
-| `readbackPeriod` | `1` | While a slot is free, submit a packed capture every N `updateGPUDepthBuffer` attempts. A busy ring does not advance the counter. `frameRender` still publishes every frame. On Android Chrome WebGL, `getBufferSubData` is an ordered GPU-process wait — set this to `3` (or higher) there. |
+| `readbackPeriod` | `1` | While a slot is free, submit a packed capture every N `updateGPUDepthBuffer` attempts. A busy ring does not advance the counter. `frameUpdate` and `frameRender` still publish every frame. On Android Chrome WebGL, `getBufferSubData` is an ordered GPU-process wait — set this to `3` (or higher) there. |
 
 WebGL constructor: `new WebglCoverageBuffer(device, maxWidth?, maxHeight?, minReadbackLag?)`.
 
@@ -176,7 +179,7 @@ WebGPU constructor: `new WebgpuCoverageBuffer(device, maxWidth?, maxHeight?)`. L
 
 Do not call `gl.flush()` or `clientWaitSync`. Leave a slot's PBO or staging buffer alone until that slot has been read.
 
-On WebGL in Chromium the frame fence signals on the `frameRender` two frames after the capture, and `execute` on the following `update` consumes it, then a worker job. Where that fence signals sooner, latency is `minReadbackLag` frames. On WebGPU the same lag applies once `mapAsync` has finished.
+On WebGL in Chromium the frame fence signals two frames after the capture. `frameUpdate` can publish it before `execute` on that same `update`, then a worker job. Where that fence signals sooner, latency is `minReadbackLag` frames. On WebGPU `frameRender` publishes once `mapAsync` has finished, and `execute` on the following `update` consumes it.
 
 ## Worker job
 
@@ -195,7 +198,7 @@ Each idle `execute` with `cpuReady`:
 3. Writes the **current** view-projection, view matrix, camera position, `aabbExpand`, `rectPadPixels`, `depthBias`, and queue ids.
 4. Transfers the bus and the write slot. The queue is cleared.
 
-The worker reprojects capture depth into the current camera (perspective only; orthographic leaves the map at far):
+The worker reprojects capture depth into the current camera (perspective only; orthographic leaves the map at far). If that capture and camera match the previous job, the last reprojected map is reused. Otherwise:
 
 1. Every capture sample is scattered into the current camera. When several land on one pixel, the nearest wins. Sky samples (within 5% of the capture far) and samples past the current far land as far, so they never occlude.
 2. A pixel no sample landed on takes the **farthest** sample of its 3×3 neighbours. With no neighbour it stays at far.
@@ -278,7 +281,7 @@ Times are milliseconds. A skipped capture leaves `coverage.stats` as it was. A b
 ## Limitations
 
 - Coarser than GPU HZB; not a shadow map or triangle-perfect visibility
-- WebGL in Chromium waits two frames for the frame fence, then one worker job. WebGPU waits until `mapAsync` finishes, at least `minReadbackLag` frames, then one worker job
+- WebGL in Chromium waits two frames for the frame fence, then one worker job. A deep GPU queue holds the copy until at most one fence stays open after the poll. WebGPU waits until `mapAsync` finishes, at least `minReadbackLag` frames, then one worker job
 - A published map older than `maxResultAge` reads as not ready, so tests return `UNKNOWN`. A download that has not finished stays in its slot and is not dropped for age
 - One in-flight worker job; a slow test stalls new submits (queue is retained)
 - Perspective cameras only for reprojection; ortho fills the map at far

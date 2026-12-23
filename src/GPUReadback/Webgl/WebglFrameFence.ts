@@ -23,7 +23,8 @@ import pc from "../../engine.js";
  *
  * WebGL only updates `SYNC_STATUS` between tasks, and Chromium issues one
  * real query per task. {@link signaledFrame} polls the oldest open fence
- * once; call it once per frame.
+ * once; call it once per task. `frameupdate` and `framerender` are separate
+ * tasks, so a hitch can retire two fences in one frame and the lag can fall.
  */
 
 /** Open fences. Past this the oldest is dropped; a later one still covers its frame. */
@@ -76,6 +77,11 @@ export class WebglFrameFence {
             gl.deleteSync(oldest.sync);
         }
         return this._signaledFrame;
+    }
+
+    /** Fences still waiting to signal. */
+    public get openCount(): number {
+        return this._fences.length;
     }
 
     /** The sync ids died with the context. Deleting them is invalid. */

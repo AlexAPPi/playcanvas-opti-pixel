@@ -2,7 +2,8 @@ import pc from "../../engine.js";
 import type { IHierarchicalZBuffer } from "../HZB/IHierarchicalZBuffer.js";
 
 /**
- * Last pack that started a readback, and the last capture {@link ICoverageBuffer.frameRender} published.
+ * Last pack that started a readback, and the last capture published by
+ * {@link ICoverageBuffer.frameUpdate} or {@link ICoverageBuffer.frameRender}.
  * A skipped capture leaves these values. Milliseconds.
  *
  * `packMs` is the CPU time to issue the pack. The GPU pack finishes inside `latencyMs`.
@@ -49,18 +50,19 @@ export interface ICoverageBuffer {
     readonly height: number;
 
     /**
-     * True while a capture published by {@link frameRender} is no older than
-     * `maxResultAge` frames, counted from the capture. False before the first
-     * publish, once nothing has replaced the map for that long, after
-     * {@link resize} changes the packed pixel count (`maxWidth * maxHeight`),
-     * and on WebGL after context loss. A resize that keeps that count leaves a
-     * published map ready.
+     * True while a capture published by {@link frameUpdate} or
+     * {@link frameRender} is no older than `maxResultAge` frames, counted from
+     * the capture. False before the first publish, once nothing has replaced
+     * the map for that long, after {@link resize} changes the packed pixel
+     * count (`maxWidth * maxHeight`), and on WebGL after context loss. A
+     * resize that keeps that count leaves a published map ready.
      */
     readonly cpuReady: boolean;
 
     /**
-     * Bumped when {@link frameRender} publishes a capture, and when {@link resize}
-     * changes the packed pixel count. Changing `readbackSlots` does not bump it.
+     * Bumped when {@link frameUpdate} or {@link frameRender} publishes a
+     * capture, and when {@link resize} changes the packed pixel count.
+     * Changing `readbackSlots` does not bump it.
      * The tester recopies {@link cpuDepth} when this differs from the copy it
      * last applied and {@link cpuReady} is set.
      */
@@ -120,14 +122,16 @@ export interface ICoverageBuffer {
 
     /**
      * When false, {@link capture} does not pack or start a readback.
-     * {@link frameRender} still publishes a readback already in flight.
+     * {@link frameUpdate} and {@link frameRender} still publish a readback
+     * already in flight.
      * Defaults to true.
      */
     cpuReadback: boolean;
 
     /**
-     * Advance the frame counter. Publishes nothing. WebGPU also starts
-     * `mapAsync` for a copy the previous {@link frameEnd} could not map yet.
+     * Advance the frame counter. On WebGL, poll the frame fence and publish a
+     * finished download when the GPU queue is short. WebGPU starts `mapAsync`
+     * for a copy the previous {@link frameEnd} could not map yet.
      * @param dt Frame delta in seconds. Unused; kept for the frame callback.
      */
     frameUpdate(dt: number): void;
@@ -137,11 +141,10 @@ export interface ICoverageBuffer {
      * {@link cpuDepth}, {@link cpuViewProjection}, and {@link cpuCameraParams},
      * then bump {@link cpuVersion}. Captures older than that one are dropped
      * unread. One that is not finished stays for a later frame. On WebGL the
-     * copy runs only once the frame fence after that capture has signaled;
-     * `getBufferSubData` can still wait for newer commands already recorded.
-     * On WebGPU the copy is out of a range `mapAsync` has already finished.
-     * Call on `framerender`, after scripts, before tests and before the GPU
-     * timer opens.
+     * copy runs only once the frame fence after that capture has signaled and
+     * at most one fence is still open. On WebGPU the copy is out of a range
+     * `mapAsync` has already finished.
+     * Call on `framerender`, after scripts, before the GPU timer opens.
      */
     frameRender(): void;
 

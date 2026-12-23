@@ -7,10 +7,11 @@ import { WebglFrameFence } from "./WebglFrameFence.js";
  * share this ring.
  *
  * The owner calls, every frame:
- * - {@link frameUpdate} on `frameupdate` — advances the frame counter.
- * - {@link frameRender} on `framerender` — publishes one slot. The only place
- *   `getBufferSubData` runs: after scripts, before PlayCanvas opens its GPU
- *   timer in `frameStart`.
+ * - {@link frameUpdate} on `frameupdate` — advances the frame counter and
+ *   publishes a finished slot when the GPU queue is short.
+ * - {@link frameRender} on `framerender` — polls the fence again and publishes
+ *   one slot. Both sites sit before PlayCanvas opens its GPU timer in
+ *   `frameStart`.
  * - {@link frameEnd} on `frameend`, after this frame's capture — fences the frame.
  *
  * `acquire` takes a free slot on a capture tick. After TF writes its
@@ -21,6 +22,11 @@ import { WebglFrameFence } from "./WebglFrameFence.js";
  * signals the fence two frames after {@link frameEnd}. Until then the slot
  * stays pending. Nothing forces a copy. A result that cannot be read in time
  * ages out instead ({@link maxResultAge}).
+ *
+ * After that fence has signaled, `getBufferSubData` can still wait for newer
+ * frames already queued. The copy runs only while at most one frame fence is
+ * still open. A deeper backlog leaves the slot pending and keeps the last
+ * published result.
  *
  * The pick is FIFO: each HZB slot is a different AABB queue and must not be
  * skipped. Coverage overrides it — every slot is a full depth map, so the
@@ -84,9 +90,9 @@ export abstract class TFStateQueue<TSlot extends TFState = TFState> {
     }
 
     /**
-     * Ring depth, at least `2`. Coverage acquires after {@link frameRender}
-     * frees a slot, so two are enough. HZB reserves its slot in
-     * {@link frameUpdate}, before that free, and needs one more.
+     * Ring depth, at least `2`. Coverage acquires after a publish frees a
+     * slot, so two are enough. HZB defaults to 3: Chromium can hold a capture
+     * for two frames.
      */
     public get slotCount() { return this._slotCount; }
     public set slotCount(value: number) {
@@ -132,15 +138,43 @@ export abstract class TFStateQueue<TSlot extends TFState = TFState> {
 
     public frameUpdate(_dt: number) {
         this._frameId++;
+        this._publishReady();
     }
 
     /**
      * Publish one slot. Call on `framerender`: after scripts, before the GPU
      * timer. The copy runs only when a fence inserted after that slot's copy
-     * has signaled; otherwise the slot waits for a later frame.
+     * has signaled and at most one fence is still open; otherwise the slot
+     * waits for a later frame.
      */
     public frameRender(): void {
+        this._publishReady();
+    }
+
+    /** Poll the oldest fence once. Chromium answers one `SYNC_STATUS` per task. */
+    private _pollFence(): void {
         this._coveredFrame = this._frameFence.signaledFrame();
+    }
+
+    /**
+     * Coverage may publish on both frame hooks. HZB overrides this: a second
+     * publish in the same frame would replace the answer set.
+     */
+    protected _mayPublish(): boolean {
+        return true;
+    }
+
+    /** A copy while more than one fence is still open can wait for newer frames. */
+    private _copyWindowOpen(): boolean {
+        return this._frameFence.openCount <= 1;
+    }
+
+    private _publishReady(): void {
+        this._pollFence();
+
+        if (!this._mayPublish() || !this._copyWindowOpen()) {
+            return;
+        }
 
         const slot = this._pickSlot();
         if (!slot) {

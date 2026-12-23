@@ -66,9 +66,9 @@ sequenceDiagram
 
 Submit work early, consume results from the last **finished** job. Do not wait for the GPU or worker on the same frame unless you accept a stall.
 
-Frame hooks are not universal: software has none; queries harvest in `frameUpdate`. Coverage and WebGL HZB read back on a three-step contract: `frameUpdate` on `frameupdate`, `frameRender` on `framerender` (the only place they copy GPU data, after scripts and before the GPU timer), and `frameEnd` on `frameend` after the capture. `OcclusionCullingSystem` drives HZB and queries, but **not** coverage — call all three on the coverage tester yourself.
+Frame hooks are not universal: software has none; queries harvest in `frameUpdate`. Coverage and WebGL HZB read back on a three-step contract: `frameUpdate` on `frameupdate`, `frameRender` on `framerender`, and `frameEnd` on `frameend` after the capture. WebGL copies GPU data on `frameUpdate` and `frameRender`, both before the GPU timer, and only while the fence queue is short. `OcclusionCullingSystem` drives HZB and queries, but **not** coverage — call all three on the coverage tester yourself.
 
-A coverage tester publishes in `frameRender`. Call the three hooks every frame, `execute` after enqueue (often in `update`), and `updateGPUDepthBuffer(hzb, camera)` after the HZB is built (`postrender`) so tests use the last finished capture.
+A coverage tester publishes in `frameUpdate` when the WebGL download is ready, otherwise in `frameRender`. Call the three hooks every frame, `execute` after enqueue (often in `update`), and `updateGPUDepthBuffer(hzb, camera)` after the HZB is built (`postrender`) so tests use the last finished capture.
 
 For **WebGPU HZB**, `execute` writes `instanceCount` into an indirect draw buffer. There is no `getOcclusionStatus` on that path.
 

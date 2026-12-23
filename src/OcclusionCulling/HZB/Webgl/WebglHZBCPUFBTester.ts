@@ -34,7 +34,7 @@ export class WebglHZBCPUFBTester implements IHierarchicalZBufferTester, IGPU2CPU
 
     /**
      * In-flight PBO slots. Default `3`, clamped to at least `2`.
-     * Two are still in flight when {@link frameUpdate} reserves the next one.
+     * Chromium can hold a capture for two frames, so the default is 3.
      */
     public get readbackSlots() { return this._queue.slotCount; }
     public set readbackSlots(value: number) { this._queue.slotCount = value; }
@@ -52,7 +52,8 @@ export class WebglHZBCPUFBTester implements IHierarchicalZBufferTester, IGPU2CPU
 
     /**
      * Submit a TF capture every N {@link frameUpdate} ticks that try to
-     * reserve a fill slot. {@link frameRender} still publishes every frame.
+     * reserve a fill slot. {@link frameUpdate} and {@link frameRender} still
+     * publish, one slot per frame.
      * Default `1`. Raise on devices where `getBufferSubData` hitches.
      */
     public get readbackPeriod() { return this._queue.readbackPeriod; }

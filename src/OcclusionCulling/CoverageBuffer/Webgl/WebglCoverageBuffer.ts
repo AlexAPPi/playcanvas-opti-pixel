@@ -110,11 +110,11 @@ export class WebglCoverageBuffer implements ICoverageBuffer {
 
     /**
      * Submit a packed capture every N attempts while a readback slot is free
-     * ({@link capture}, or the tester wrapper). {@link frameRender} still
-     * publishes every frame. The pack is skipped when every slot is in flight
-     * and on ticks that will not capture. An attempt with no free slot does
-     * not advance this counter. Default `1`. Raise on devices where
-     * `getBufferSubData` hitches.
+     * ({@link capture}, or the tester wrapper). {@link frameUpdate} and
+     * {@link frameRender} still publish every frame. The pack is skipped when
+     * every slot is in flight and on ticks that will not capture. An attempt
+     * with no free slot does not advance this counter. Default `1`. Raise on
+     * devices where `getBufferSubData` hitches.
      */
     public get readbackPeriod() { return this._readback.readbackPeriod; }
     public set readbackPeriod(value: number) {
