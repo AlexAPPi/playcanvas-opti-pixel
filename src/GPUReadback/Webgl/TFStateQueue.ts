@@ -24,9 +24,12 @@ import { WebglFrameFence } from "./WebglFrameFence.js";
  * ages out instead ({@link maxResultAge}).
  *
  * After that fence has signaled, `getBufferSubData` can still wait for newer
- * frames already queued. The copy runs only while at most one frame fence is
- * still open. A deeper backlog leaves the slot pending and keeps the last
- * published result.
+ * frames already queued. The copy runs while the GPU is only a couple of
+ * frames behind, or while at most one frame fence is still open. A deeper
+ * backlog leaves the slot pending and keeps the last published result.
+ * After the page was hidden the fence can sit a few frames behind on a light
+ * scene. That copy first waits for the GPU to catch up, then reads, so the
+ * download stays cheap and the GPU timer still sees the frame.
  *
  * The pick is FIFO: each HZB slot is a different AABB queue and must not be
  * skipped. Coverage overrides it — every slot is a full depth map, so the
@@ -144,8 +147,8 @@ export abstract class TFStateQueue<TSlot extends TFState = TFState> {
     /**
      * Publish one slot. Call on `framerender`: after scripts, before the GPU
      * timer. The copy runs only when a fence inserted after that slot's copy
-     * has signaled and at most one fence is still open; otherwise the slot
-     * waits for a later frame.
+     * has signaled and the newest signaled fence is within five frames.
+     * A lag of three to five frames waits for the GPU first, then reads.
      */
     public frameRender(): void {
         this._publishReady();
@@ -164,9 +167,21 @@ export abstract class TFStateQueue<TSlot extends TFState = TFState> {
         return true;
     }
 
-    /** A copy while more than one fence is still open can wait for newer frames. */
+    /** Short GPU queue: a copy here stays cheap and leaves the timer intact. */
+    private _caughtUp(): boolean {
+        return this._frameFence.openCount <= 1
+            || (this._coveredFrame >= 0 && this._frameId - this._coveredFrame <= 2);
+    }
+
+    /**
+     * A copy while newer frames are still queued waits for that work.
+     * After the page was hidden the fence can sit a few frames behind on a
+     * light scene, and that copy still runs. A heavy frame sits further
+     * behind and skips the copy.
+     */
     private _copyWindowOpen(): boolean {
-        return this._frameFence.openCount <= 1;
+        return this._caughtUp()
+            || (this._coveredFrame >= 0 && this._frameId - this._coveredFrame <= 5);
     }
 
     private _publishReady(): void {
@@ -182,6 +197,14 @@ export abstract class TFStateQueue<TSlot extends TFState = TFState> {
         }
 
         this._dropSuperseded(slot);
+
+        if (!this._caughtUp()) {
+            const gl = this._device.gl;
+            if (gl && !this._device.isContextLost()) {
+                gl.finish();
+                this._pollFence();
+            }
+        }
 
         if (!this._commit(slot)) {
             slot.abortRead();
