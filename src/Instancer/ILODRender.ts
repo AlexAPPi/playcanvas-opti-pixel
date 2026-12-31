@@ -21,6 +21,18 @@ export interface ILODRender {
     readonly meshes: pc.MeshInstance[];
 
     /**
+     * Compute local instance matrices once instead of every frame.
+     * After moving meshes or the root, call {@link invalidateMatrixes}.
+     * @default false
+     */
+    bakeMatrixes: boolean;
+
+    /**
+     * Recompute baked local instance matrices on the next {@link end}.
+     */
+    invalidateMatrixes(): void;
+
+    /**
      * Computes the combined bounding box for all meshes.
      *
      * If root is defined, the bounding box is converted to the root local space
@@ -65,6 +77,8 @@ export interface ILODRender {
      *
      * Updates instancing counts and, when needed, local matrices relative to
      * the root entity, keeping the root scale.
+     * When {@link bakeMatrixes} is enabled, matrices are written once until
+     * {@link invalidateMatrixes} is called.
      */
     end(): void;
 

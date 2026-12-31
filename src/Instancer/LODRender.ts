@@ -30,6 +30,27 @@ export class LODRender implements ILODRender {
      */
     public sortObjects: boolean = false;
 
+    private _bakeMatrixes: boolean = false;
+    private _matrixesDirty: boolean = true;
+
+    /**
+     * Compute local instance matrices once instead of every frame.
+     * After moving meshes or the root, call {@link invalidateMatrixes}.
+     */
+    public get bakeMatrixes(): boolean {
+        return this._bakeMatrixes;
+    }
+
+    public set bakeMatrixes(value: boolean) {
+        this._bakeMatrixes = !!value;
+        this._matrixesDirty = true;
+    }
+
+    /** Recompute baked local instance matrices on the next {@link end}. */
+    public invalidateMatrixes(): void {
+        this._matrixesDirty = true;
+    }
+
     public constructor(list: GPUInstancedList, meshes: pc.MeshInstance[], root: pc.Entity | null = null) {
         this.list = list;
         this.root = root;
@@ -144,7 +165,7 @@ export class LODRender implements ILODRender {
         const meshes = this.meshes;
         const matrixes = this.meshesMatrix;
         const numMeshes = meshes.length;
-        const needUpdateMatrix  = count > 0 && root;
+        const needUpdateMatrix = !!root && (this._bakeMatrixes ? this._matrixesDirty : count > 0);
 
         this.list.update();
 
@@ -163,6 +184,10 @@ export class LODRender implements ILODRender {
                 meshLocalMatrix.mulAffine2(_tempMat41, mesh.node.getWorldTransform());
                 mesh.setParameter("uInstancerLocalInstanceMatrix", meshLocalMatrix.data);
             }
+        }
+
+        if (needUpdateMatrix) {
+            this._matrixesDirty = false;
         }
     }
 
