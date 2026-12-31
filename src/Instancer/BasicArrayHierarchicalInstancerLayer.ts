@@ -56,6 +56,7 @@ export class BasicArrayHierarchicalInstancerLayer<
 
     protected _needUpdateMaterials: boolean = true;
     protected _time: number = 0;
+    private _bakeMatrixes: boolean = false;
 
     protected _maxInstanceBoundingBox: pc.BoundingBox = new pc.BoundingBox();
     protected _instanceAABBCenter: pc.Vec3 = new pc.Vec3();
@@ -98,6 +99,41 @@ export class BasicArrayHierarchicalInstancerLayer<
     public get device(): pc.GraphicsDevice { return this._host.device; }
 
     public get capacity(): number { return this._host.capacity; }
+
+    /**
+     * Compute LOD mesh matrices once instead of every frame.
+     * After moving LOD meshes or their roots, call {@link invalidateMatrixes}.
+     */
+    public get bakeMatrixes(): boolean {
+        return this._bakeMatrixes;
+    }
+
+    public set bakeMatrixes(value: boolean) {
+        const next = !!value;
+        if (this._bakeMatrixes === next) {
+            return;
+        }
+        this._bakeMatrixes = next;
+        this._setLodBakeMatrixes(next);
+    }
+
+    /** Re-bake LOD mesh matrices after moving LOD meshes or their roots. */
+    public invalidateMatrixes(): void {
+        const lods = this.LODs;
+        for (let i = 0; i < lods.length; i++) {
+            lods[i].render?.invalidateMatrixes();
+        }
+    }
+
+    private _setLodBakeMatrixes(bakeMatrixes: boolean): void {
+        const lods = this.LODs;
+        for (let i = 0; i < lods.length; i++) {
+            const render = lods[i].render;
+            if (render) {
+                render.bakeMatrixes = bakeMatrixes;
+            }
+        }
+    }
 
     public constructor(host: THost, layer: number) {
         this._id = registrationInstancerLayer(this);
@@ -256,6 +292,7 @@ export class BasicArrayHierarchicalInstancerLayer<
     protected _createRender(meshInstanceList: pc.MeshInstance[], root: pc.Entity | null): ILODRender {
         const instancedList = new GPUInstancedList(this.device, this.capacity);
         const render = new LODRender(instancedList, meshInstanceList, root);
+        render.bakeMatrixes = this._bakeMatrixes;
         this._patchMeshInstancesMaterials(meshInstanceList);
         return render;
     }
